@@ -9,6 +9,12 @@
   created OCI index's digest, even if a newer release superseded the build.
 - The nginx example records request paths without query strings so it does
   not log the checker's direct IP from `/judge`.
+- The compose examples give the server's full 50-second shutdown drain
+  (`stop_grace_period: 55s`), and `JUDGE_IMAGE` can pin the signed image by
+  digest. The Cloudflare Tunnel example is pinned to a digest too.
+- A repeated `CF-Connecting-IP` or `X-Forwarded-For` header is documented:
+  the merged value may fall back to the socket peer for the verdict while the
+  signed echo keeps what arrived.
 - Update `curve25519-dalek` to address RUSTSEC-2026-0620.
 - The default public connection cap is 1024. Set `MAX_CONNECTIONS` to tune
   it and `MONITOR_PORT` for a separate, loopback-only health/readiness/metrics

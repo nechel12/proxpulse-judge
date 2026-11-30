@@ -38,6 +38,15 @@ docker compose -f docker-compose.ghcr.yml up -d
 docker compose -f docker-compose.ghcr.yml pull && docker compose -f docker-compose.ghcr.yml up -d
 ```
 
+`JUDGE_IMAGE` follows the latest signed release by default. Set it to a digest
+from `docker buildx imagetools inspect` (or the release attestation) when a
+deployment must stay on one exact image:
+
+```sh
+JUDGE_IMAGE=ghcr.io/nechel12/proxpulse-judge@sha256:<digest> \
+  docker compose -f docker-compose.ghcr.yml up -d
+```
+
 With your own MaxMind or DB-IP files, the default `Dockerfile` target is built
 and `./geo` is mounted (`docker-compose.yml`). The other documented target,
 `dbip-image`, contains DB-IP Lite without requiring a writable disk.
@@ -215,9 +224,11 @@ judge binary run on the host. For containers, use
 `http://proxpulse-judge:8000` and the shared `proxpulse-net` created by Compose:
 
 ```sh
+# cloudflared 2026.11.2, multi-arch digest; update it when upgrading.
 docker run -d --name cf-tunnel --restart unless-stopped \
   --network proxpulse-net \
-  cloudflare/cloudflared:latest tunnel --no-autoupdate run --token <TOKEN>
+  cloudflare/cloudflared@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6 \
+  tunnel --no-autoupdate run --token <TOKEN>
 ```
 
 An existing tunnel can be connected with

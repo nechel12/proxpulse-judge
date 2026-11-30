@@ -58,7 +58,11 @@ allowlist; forwarded identity is used only from a matching immediate socket
 peer, with first-untrusted-from-right XFF resolution. `CF-Connecting-IP`
 additionally requires `TRUST_CF=1` and a deployment that prevents bypassing
 Cloudflare. A misconfigured allowlist or trusted header lets clients spoof the
-reported IP/geo and the rate-limit key. Verdicts are heuristics, not a security
+reported IP/geo and the rate-limit key. Repeated `X-Forwarded-For` or
+`CF-Connecting-IP` headers are merged with `, ` before parsing. If the merged
+value is not a valid address, the verdict falls back to the socket peer; the
+signed echo still shows what arrived. This affects only that request and cannot
+hide a leak from the checker. Verdicts are heuristics, not a security
 boundary. A signature
 proves an answer came from the judge only as far as the client can trust the
 key it fetched; see "Signed answers" in the README.

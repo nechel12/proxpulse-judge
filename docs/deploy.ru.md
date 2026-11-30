@@ -38,6 +38,15 @@ docker compose -f docker-compose.ghcr.yml up -d
 docker compose -f docker-compose.ghcr.yml pull && docker compose -f docker-compose.ghcr.yml up -d
 ```
 
+`JUDGE_IMAGE` по умолчанию следует за последним подписанным релизом. Укажите
+digest из `docker buildx imagetools inspect` (или из attestation релиза), если
+развёртывание должно оставаться на одном точном образе:
+
+```sh
+JUDGE_IMAGE=ghcr.io/nechel12/proxpulse-judge@sha256:<digest> \
+  docker compose -f docker-compose.ghcr.yml up -d
+```
+
 Со своими файлами MaxMind или DB-IP собирается цель `Dockerfile` по умолчанию
 и монтируется `./geo` (`docker-compose.yml`). Другая документируемая цель,
 `dbip-image`, содержит DB-IP Lite и не требует записываемого диска.
@@ -212,9 +221,11 @@ judge работают на хосте. Для контейнеров — `http:
 `proxpulse-net`, создаваемую Compose:
 
 ```sh
+# cloudflared 2026.11.2, multi-arch digest; обновляйте при апгрейде.
 docker run -d --name cf-tunnel --restart unless-stopped \
   --network proxpulse-net \
-  cloudflare/cloudflared:latest tunnel --no-autoupdate run --token <TOKEN>
+  cloudflare/cloudflared@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6 \
+  tunnel --no-autoupdate run --token <TOKEN>
 ```
 
 Существующий туннель подключается командой
