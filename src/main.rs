@@ -130,12 +130,16 @@ async fn main() {
 
     let addr = SocketAddr::new(cfg.bind, cfg.port);
     tracing::info!(
-        "proxpulse-judge v{VERSION} on {addr} (trust_proxy={}, trust_cf={}, rate_per_minute={}, edge_headers={:?}, metrics_token={}, signing_key={} {})",
+        "proxpulse-judge v{VERSION} on {addr} (trust_proxy={}, trust_cf={}, rate_per_minute={}, edge_headers={:?}, metrics={}, signing_key={} {})",
         cfg.trust_proxy,
         cfg.trust_cf,
         cfg.rate_per_minute,
         cfg.edge_headers,
-        cfg.metrics_token.is_some(),
+        if cfg.metrics_token.is_some() {
+            "bearer"
+        } else {
+            "disabled"
+        },
         cfg.signer.key_id,
         if cfg.signer.ephemeral {
             "(generated, changes on restart)"

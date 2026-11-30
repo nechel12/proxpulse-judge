@@ -10,21 +10,88 @@ pub struct Config {
     pub port: u16,
     pub bind: IpAddr,
     pub geo_dir: String,
-    /// Behind a reverse proxy: client IP from the end of X-Forwarded-For.
+    /// Accept forwarded headers only from these TCP peers.
     pub trust_proxy: bool,
     /// Behind Cloudflare: client IP from CF-Connecting-IP (needs trust_proxy).
     pub trust_cf: bool,
+    pub trusted_proxies: Vec<IpNetwork>,
     pub rdns_timeout: Duration,
     /// Burst and sustained requests per client per minute; 0 disables.
     pub rate_per_minute: u32,
     /// Lowercased names of headers our own reverse proxy adds; they are
     /// not attributed to the checked proxy.
     pub edge_headers: Vec<String>,
-    /// Bearer token required by `/metrics`; open when unset.
+    /// Bearer token required by `/metrics`; the endpoint is disabled when unset.
     pub metrics_token: Option<String>,
     /// Signs /judge answers: the `SIGNING_KEY` seed, or a key generated at
     /// startup when it is not set.
     pub signer: Signer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpNetwork {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNetwork {
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        match (self.addr, addr.to_canonical()) {
+            (IpAddr::V4(network), IpAddr::V4(addr)) => {
+                let shift = 32 - self.prefix;
+                u32::from(network) >> shift == u32::from(addr) >> shift
+            }
+            (IpAddr::V6(network), IpAddr::V6(addr)) => {
+                let shift = 128 - self.prefix;
+                u128::from(network) >> shift == u128::from(addr) >> shift
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for IpNetwork {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (raw_addr, raw_prefix) = match raw.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (raw, None),
+        };
+        let addr = raw_addr
+            .parse::<IpAddr>()
+            .map_err(|_| format!("not an IP address: {raw_addr:?}"))?
+            .to_canonical();
+        let max_prefix = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match raw_prefix {
+            Some(prefix) => prefix
+                .parse::<u8>()
+                .map_err(|_| format!("invalid prefix length: {prefix:?}"))?,
+            None => max_prefix,
+        };
+        if prefix == 0 {
+            return Err("prefix 0 would trust every peer; list the actual proxies".to_string());
+        }
+        if prefix > max_prefix {
+            return Err(format!("prefix must be 1 to {max_prefix}, got {prefix}"));
+        }
+        Ok(Self { addr, prefix })
+    }
+}
+
+/// `TRUSTED_PROXIES`: the immediate reverse proxies' addresses or networks.
+/// Empty entries are ignored, but an empty allowlist cannot enable TRUST_PROXY.
+pub fn parse_trusted_proxies(raw: Option<&str>) -> Result<Vec<IpNetwork>, String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .parse()
+                .map_err(|err| format!("TRUSTED_PROXIES: {entry:?}: {err}"))
+        })
+        .collect()
 }
 
 fn var(name: &str) -> Option<String> {
@@ -39,6 +106,17 @@ impl Config {
     fn from_lookup(lookup: impl Fn(&str) -> Result<String, env::VarError>) -> Result<Self, String> {
         let get = |name: &str| parse_var(name, lookup(name));
         let trust_proxy = parse_flag("TRUST_PROXY", get("TRUST_PROXY")?.as_deref())?;
+        let mut trusted_proxies = parse_trusted_proxies(get("TRUSTED_PROXIES")?.as_deref())?;
+        if trust_proxy && trusted_proxies.is_empty() {
+            return Err(
+                "TRUST_PROXY=1 requires TRUSTED_PROXIES with the reverse proxy IPs/CIDRs"
+                    .to_string(),
+            );
+        }
+        if !trust_proxy && !trusted_proxies.is_empty() {
+            tracing::warn!("TRUSTED_PROXIES is ignored without TRUST_PROXY=1");
+            trusted_proxies.clear();
+        }
         // Parsed either way, so a typo stops startup even when it has no
         // effect yet. CF headers are proxy headers too: without TRUST_PROXY
         // the service must resolve the IP from the socket, never from client
@@ -61,6 +139,7 @@ impl Config {
             geo_dir: geo_dir(get("GEO_DIR")?.as_deref()),
             trust_proxy,
             trust_cf,
+            trusted_proxies,
             rdns_timeout: parse_rdns_timeout(get("RDNS_TIMEOUT")?.as_deref())?,
             rate_per_minute: parse_number(
                 "RATE_LIMIT_PER_MINUTE",
@@ -192,8 +271,8 @@ pub fn parse_signer(raw: Option<&str>) -> Result<Signer, String> {
 }
 
 /// A variable's value at startup. One that is not Unicode stops startup instead
-/// of silently counting as unset, which would leave `/metrics` open when it is
-/// `METRICS_TOKEN`.
+/// of silently counting as unset and changing a security-sensitive setting such
+/// as `METRICS_TOKEN`.
 fn parse_var(name: &str, raw: Result<String, env::VarError>) -> Result<Option<String>, String> {
     match raw {
         Ok(value) => Ok(Some(value)),
@@ -240,6 +319,7 @@ mod tests {
         for name in [
             "TRUST_PROXY",
             "TRUST_CF",
+            "TRUSTED_PROXIES",
             "EDGE_HEADERS",
             "PORT",
             "BIND_ADDR",
@@ -269,6 +349,7 @@ mod tests {
         let cfg = Config::from_lookup(|_| Err(env::VarError::NotPresent)).unwrap();
         assert_eq!(cfg.port, 8000);
         assert!(!cfg.trust_proxy && !cfg.trust_cf);
+        assert!(cfg.trusted_proxies.is_empty());
         assert!(cfg.metrics_token.is_none());
         assert!(cfg.signer.ephemeral);
     }
@@ -323,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn trust_cf_needs_trust_proxy() {
+    fn trust_cf_needs_trust_proxy_and_an_allowlist() {
         let cfg = Config::from_lookup(|var| match var {
             "TRUST_CF" => Ok("1".to_string()),
             _ => Err(env::VarError::NotPresent),
@@ -332,10 +413,70 @@ mod tests {
         assert!(!cfg.trust_proxy && !cfg.trust_cf);
         let cfg = Config::from_lookup(|var| match var {
             "TRUST_CF" | "TRUST_PROXY" => Ok("1".to_string()),
+            "TRUSTED_PROXIES" => Ok("127.0.0.1, ::1/128".to_string()),
             _ => Err(env::VarError::NotPresent),
         })
         .unwrap();
         assert!(cfg.trust_proxy && cfg.trust_cf);
+        assert_eq!(cfg.trusted_proxies.len(), 2);
+    }
+
+    #[test]
+    fn trusted_proxy_networks_match_ipv4_and_ipv6() {
+        let networks = parse_trusted_proxies(Some(
+            " 192.0.2.128/25, 127.0.0.1, 2001:db8::/32, ::1/128,, ",
+        ))
+        .unwrap();
+        let contains = |index: usize, addr: &str| networks[index].contains(addr.parse().unwrap());
+        assert!(contains(0, "192.0.2.128"));
+        assert!(contains(0, "192.0.2.255"));
+        assert!(!contains(0, "192.0.2.127"));
+        assert!(contains(1, "127.0.0.1"));
+        assert!(!contains(1, "127.0.0.2"));
+        assert!(contains(2, "2001:db8:ffff::1"));
+        assert!(!contains(2, "2001:db9::1"));
+        assert!(!contains(2, "::1"));
+        assert!(contains(3, "::1"));
+        assert!(!contains(3, "127.0.0.1"));
+
+        let v4: IpNetwork = "192.0.2.0/24".parse().unwrap();
+        assert!(v4.contains("::ffff:192.0.2.7".parse().unwrap()));
+        let mapped: IpNetwork = "::ffff:192.0.2.7".parse().unwrap();
+        assert!(mapped.contains("192.0.2.7".parse().unwrap()));
+    }
+
+    #[test]
+    fn trusted_proxy_networks_reject_invalid_or_unrestricted_entries() {
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "192.0.2.1/33",
+            "2001:db8::1/129",
+            "192.0.2.1/",
+            "192.0.2.1/24/1",
+            "localhost",
+            "[::1]",
+        ] {
+            let err = parse_trusted_proxies(Some(bad)).unwrap_err();
+            assert!(err.starts_with("TRUSTED_PROXIES"), "{bad}: {err}");
+        }
+        for empty in [None, Some(""), Some(" , ,")] {
+            let err = Config::from_lookup(|var| match var {
+                "TRUST_PROXY" => Ok("1".to_string()),
+                "TRUSTED_PROXIES" => empty.map(str::to_string).ok_or(env::VarError::NotPresent),
+                _ => Err(env::VarError::NotPresent),
+            })
+            .err()
+            .unwrap();
+            assert!(err.contains("requires TRUSTED_PROXIES"), "{empty:?}: {err}");
+        }
+        let err = Config::from_lookup(|var| match var {
+            "TRUSTED_PROXIES" => Ok("not-an-ip".to_string()),
+            _ => Err(env::VarError::NotPresent),
+        })
+        .err()
+        .unwrap();
+        assert!(err.starts_with("TRUSTED_PROXIES"));
     }
 
     #[test]

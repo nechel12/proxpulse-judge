@@ -21,11 +21,11 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-use crate::config::Config;
+use crate::config::{Config, IpNetwork};
 use crate::geo::{self, GeoInfo, GeoPool};
 use crate::logic::{
-    self, Client, anonymity_level, classify_ip, client_ip, normalize_chain, normalize_host,
-    pre_edge_xff,
+    self, Client, anonymity_level, classify_ip, client_ip_with_trusted_proxies, normalize_chain,
+    normalize_host, pre_edge_xff,
 };
 use crate::metrics::{Metrics, inc};
 use crate::ratelimit::RateLimit;
@@ -47,6 +47,7 @@ pub struct AppState {
     pub concurrency: Arc<Semaphore>,
     pub trust_proxy: bool,
     pub trust_cf: bool,
+    pub trusted_proxies: Vec<IpNetwork>,
     pub rdns_timeout: Duration,
     pub edge_headers: Vec<String>,
     pub metrics_token: Option<String>,
@@ -68,6 +69,7 @@ impl AppState {
             concurrency: Arc::new(Semaphore::new(MAX_CONCURRENCY)),
             trust_proxy: cfg.trust_proxy,
             trust_cf: cfg.trust_cf,
+            trusted_proxies: cfg.trusted_proxies.clone(),
             rdns_timeout: cfg.rdns_timeout,
             edge_headers: cfg.edge_headers.clone(),
             metrics_token: cfg.metrics_token.clone(),
@@ -221,18 +223,42 @@ fn headers_lower(headers: &HeaderMap) -> HashMap<String, String> {
         .collect()
 }
 
-/// The client address. The server always attaches the socket address; a
-/// stand-in would have put every client into one rate-limit bucket.
-fn self_ip(s: &AppState, headers: &HeaderMap, conn: SocketAddr) -> Client {
+#[derive(Clone, Copy)]
+struct RequestClient {
+    client: Client,
+    trust_proxy: bool,
+    trust_cf: bool,
+}
+
+/// Forwarded headers and infrastructure exceptions apply only when the actual
+/// socket peer is in the allowlist, not merely when a proxy is configured.
+fn request_client(s: &AppState, headers: &HeaderMap, conn: SocketAddr) -> RequestClient {
+    let trust_proxy = s.trust_proxy
+        && s.trusted_proxies
+            .iter()
+            .any(|network| network.contains(conn.ip()));
+    let trust_cf = trust_proxy && s.trust_cf;
     let cf = joined_header(headers, "cf-connecting-ip");
     let xff = joined_header(headers, "x-forwarded-for");
-    client_ip(
+    let client = client_ip_with_trusted_proxies(
         cf.as_deref(),
         xff.as_deref(),
         conn.ip(),
-        s.trust_proxy,
-        s.trust_cf,
-    )
+        trust_proxy,
+        trust_cf,
+        |ip| s.trusted_proxies.iter().any(|network| network.contains(ip)),
+    );
+    RequestClient {
+        client,
+        trust_proxy,
+        trust_cf,
+    }
+}
+
+/// The client address. The server always attaches the socket address; a
+/// stand-in would have put every client into one rate-limit bucket.
+fn self_ip(s: &AppState, headers: &HeaderMap, conn: SocketAddr) -> Client {
+    request_client(s, headers, conn).client
 }
 
 /// Request headers as the client side sent them: X-Forwarded-For keeps
@@ -243,11 +269,12 @@ fn proxy_view(
     s: &AppState,
     headers: &HeaderMap,
     me: Client,
+    trust_proxy: bool,
 ) -> (HashMap<String, String>, Vec<String>) {
     let mut view = headers_lower(headers);
     let pre_edge = pre_edge_xff(view.get("x-forwarded-for").map(String::as_str), me);
     let chain = normalize_chain(&pre_edge);
-    if s.trust_proxy {
+    if trust_proxy {
         view.retain(|name, _| !s.edge_headers.contains(name));
         if pre_edge.is_empty() {
             view.remove("x-forwarded-for");
@@ -359,8 +386,6 @@ async fn index(State(s): State<Arc<AppState>>) -> impl IntoResponse {
         "service": "proxpulse-judge",
         "version": VERSION,
         "repository": REPOSITORY,
-        "trust_proxy": s.trust_proxy,
-        "trust_cf": s.trust_cf,
         "geo_sources": s.geo.sources(),
         "licenses": {
             "dbip_lite": {
@@ -416,19 +441,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 async fn metrics_ep(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(token) = &s.metrics_token {
-        let presented = headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
-        if !presented.is_some_and(|p| constant_time_eq(p.as_bytes(), token.as_bytes())) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, "Bearer")],
-                Json(serde_json::json!({ "error": "unauthorized" })),
-            )
-                .into_response();
-        }
+    let Some(token) = &s.metrics_token else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "metrics disabled" })),
+        )
+            .into_response();
+    };
+    let presented = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if !presented.is_some_and(|p| constant_time_eq(p.as_bytes(), token.as_bytes())) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response();
     }
     let body = s.metrics.render(!s.geo.sources().is_empty(), VERSION);
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
@@ -451,9 +481,9 @@ async fn headers_echo(
     conn: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let me = self_ip(&s, &headers, conn.0);
-    let (view, chain) = proxy_view(&s, &headers, me);
-    Json(serde_json::json!({ "ip": me.ip, "headers": view, "xff_chain": chain }))
+    let me = request_client(&s, &headers, conn.0);
+    let (view, chain) = proxy_view(&s, &headers, me.client, me.trust_proxy);
+    Json(serde_json::json!({ "ip": me.client.ip, "headers": view, "xff_chain": chain }))
 }
 
 async fn geo_ep(
@@ -511,22 +541,22 @@ async fn judge(
     headers: HeaderMap,
     Query(p): Query<JudgeParams>,
 ) -> Response {
-    let me = self_ip(&s, &headers, conn.0);
-    let (view, chain) = proxy_view(&s, &headers, me);
+    let me = request_client(&s, &headers, conn.0);
+    let (view, chain) = proxy_view(&s, &headers, me.client, me.trust_proxy);
     // A line feed would move bytes between the signed fields (sign::message),
     // so such a value counts as absent for the verdict and the signature alike.
     let direct_raw = p.direct_ip.as_deref().filter(|d| !d.contains('\n'));
     // garbage direct_ip is ignored instead of compared (a header value
     // could otherwise "match" it and fake a transparent verdict)
     let direct = direct_raw.and_then(normalize_host);
-    let level = anonymity_level(&view, direct.as_deref(), s.trust_proxy, s.trust_cf);
+    let level = anonymity_level(&view, direct.as_deref(), me.trust_proxy, me.trust_cf);
 
-    let g = geo_cached(&s, me.ip);
-    let ptr = maybe_rdns(&s, me.ip, g.aso.as_deref()).await;
+    let g = geo_cached(&s, me.client.ip);
+    let ptr = maybe_rdns(&s, me.client.ip, g.aso.as_deref()).await;
     let (t, signals) = classify_ip(g.aso.as_deref(), ptr.as_deref());
 
     let body = serde_json::json!({
-        "ip": me.ip,
+        "ip": me.client.ip,
         "headers": view,
         "xff_chain": chain,
         "anonymity": level,
@@ -622,6 +652,7 @@ mod api_tests {
             geo_dir: NO_GEO_DIR.to_string(),
             trust_proxy: true,
             trust_cf: true,
+            trusted_proxies: crate::config::parse_trusted_proxies(Some("127.0.0.1, ::1")).unwrap(),
             rdns_timeout,
             rate_per_minute: per_minute,
             edge_headers: vec![],
@@ -765,6 +796,159 @@ mod api_tests {
     }
 
     #[tokio::test]
+    async fn untrusted_socket_peer_cannot_spoof_headers_or_hide_leaks() {
+        let mut cfg = test_config(1_000_000, Duration::ZERO);
+        cfg.edge_headers = vec!["x-real-ip".to_string()];
+        let v = json(
+            test_app_with(&cfg),
+            get_with(
+                "/judge?direct_ip=1.1.1.1",
+                &[
+                    ("x-test-peer", "198.51.100.20:1234"),
+                    ("cf-connecting-ip", "1.1.1.1"),
+                    ("x-forwarded-for", "9.9.9.9, 5.6.7.8"),
+                    ("x-real-ip", "5.6.7.8"),
+                    ("x-forwarded-proto", "https"),
+                    ("cf-ray", "spoofed"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(v["ip"], "198.51.100.20");
+        assert_eq!(v["anonymity"], "transparent");
+        assert_eq!(v["headers"]["x-forwarded-for"], "9.9.9.9, 5.6.7.8");
+        assert_eq!(v["headers"]["x-real-ip"], "5.6.7.8");
+        assert_eq!(v["headers"]["x-forwarded-proto"], "https");
+        assert_eq!(v["xff_chain"], serde_json::json!(["9.9.9.9", "5.6.7.8"]));
+    }
+
+    #[tokio::test]
+    async fn trusted_socket_peer_applies_cf_and_edge_exceptions() {
+        let mut cfg = test_config(1_000_000, Duration::ZERO);
+        cfg.edge_headers = vec!["x-real-ip".to_string()];
+        let v = json(
+            test_app_with(&cfg),
+            get_with(
+                "/judge?direct_ip=1.1.1.1",
+                &[
+                    ("cf-connecting-ip", "1.1.1.1"),
+                    ("x-forwarded-for", "1.1.1.1"),
+                    ("x-real-ip", "1.1.1.1"),
+                    ("x-forwarded-proto", "https"),
+                    ("cf-ray", "valid-edge-value"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(v["ip"], "1.1.1.1");
+        assert_eq!(v["anonymity"], "elite");
+        assert!(v["headers"].get("x-forwarded-for").is_none());
+        assert!(v["headers"].get("x-real-ip").is_none());
+        assert_eq!(v["headers"]["x-forwarded-proto"], "https");
+    }
+
+    #[tokio::test]
+    async fn spoofed_headers_do_not_rotate_an_untrusted_peers_rate_limit() {
+        let app = test_app_with(&test_config(2, Duration::ZERO));
+        let spoofed = |peer: &str, claimed: &str| {
+            get_with(
+                "/ip",
+                &[
+                    ("x-test-peer", peer),
+                    ("cf-connecting-ip", claimed),
+                    ("x-forwarded-for", claimed),
+                ],
+            )
+        };
+        let peer = "198.51.100.20:1234";
+        assert_eq!(
+            json(app.clone(), spoofed(peer, "9.9.9.9")).await["ip"],
+            "198.51.100.20"
+        );
+        let second = app.clone().oneshot(spoofed(peer, "8.8.8.8")).await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let limited = app.clone().oneshot(spoofed(peer, "7.7.7.7")).await.unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        let other = app
+            .oneshot(spoofed("198.51.100.21:1234", "6.6.6.6"))
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_chain_stops_at_the_first_untrusted_hop() {
+        let mut cfg = test_config(1_000_000, Duration::ZERO);
+        cfg.trust_cf = false;
+        cfg.trusted_proxies = crate::config::parse_trusted_proxies(Some(
+            "127.0.0.1, 192.0.2.0/24, 2001:db8:1234::/48",
+        ))
+        .unwrap();
+        let app = test_app_with(&cfg);
+        let v = json(
+            app.clone(),
+            get_with(
+                "/judge?direct_ip=1.1.1.1",
+                &[(
+                    "x-forwarded-for",
+                    "1.1.1.1, 5.6.7.8, 2001:db8:1234::10, 192.0.2.10",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(v["ip"], "5.6.7.8");
+        assert_eq!(v["xff_chain"], serde_json::json!(["1.1.1.1"]));
+        assert_eq!(v["headers"]["x-forwarded-for"], "1.1.1.1");
+        assert_eq!(v["anonymity"], "transparent");
+
+        let v = json(
+            app.clone(),
+            get_with(
+                "/judge",
+                &[("x-forwarded-for", "9.9.9.9, 8.8.8.8, 192.0.2.10")],
+            ),
+        )
+        .await;
+        assert_eq!(v["ip"], "8.8.8.8");
+        assert_eq!(v["xff_chain"], serde_json::json!(["9.9.9.9"]));
+        assert_eq!(v["anonymity"], "anonymous");
+
+        let v = json(
+            app,
+            get_with(
+                "/judge",
+                &[(
+                    "x-forwarded-for",
+                    "2001:db8:ffff::5, 2001:db8:1234::10, 192.0.2.10",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(v["ip"], "2001:db8:ffff::5");
+        assert_eq!(v["xff_chain"], serde_json::json!([]));
+        assert_eq!(v["anonymity"], "elite");
+    }
+
+    #[tokio::test]
+    async fn invalid_cf_and_xff_fall_back_to_the_socket() {
+        let v = json(
+            test_app(),
+            get_with(
+                "/judge",
+                &[
+                    ("cf-connecting-ip", "not-an-ip"),
+                    ("x-forwarded-for", "5.6.7.8, not-an-ip"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(v["ip"], "127.0.0.1");
+        assert_eq!(v["headers"]["x-forwarded-for"], "5.6.7.8, not-an-ip");
+        assert_eq!(v["xff_chain"], serde_json::json!(["5.6.7.8"]));
+        assert_eq!(v["anonymity"], "anonymous");
+    }
+
+    #[tokio::test]
     async fn each_socket_address_has_its_own_rate_limit() {
         // TRUST_PROXY=0: the key is the socket address, one bucket each.
         let mut cfg = test_config(1, Duration::ZERO);
@@ -809,7 +993,12 @@ mod api_tests {
             StatusCode::TOO_MANY_REQUESTS
         );
         for path in ["/healthz", "/readyz", "/metrics"] {
-            assert_eq!(quick(get_with(path, &[])).await, StatusCode::OK, "{path}");
+            let expected = if path == "/metrics" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(quick(get_with(path, &[])).await, expected, "{path}");
         }
     }
 
@@ -830,7 +1019,12 @@ mod api_tests {
             "/ip", "/headers", "/geo", "/type", "/judge", "/key", "/healthz", "/readyz", "/metrics",
         ] {
             let res = test_app().oneshot(get_with(path, &[])).await.unwrap();
-            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            let expected = if path == "/metrics" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(res.status(), expected, "{path}");
             assert_eq!(
                 res.headers()
                     .get(CACHE_CONTROL)
@@ -859,7 +1053,19 @@ mod api_tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["geo_ready"], false);
 
-        let metrics = app.oneshot(get_with("/metrics", &[])).await.unwrap();
+        let disabled = app.oneshot(get_with("/metrics", &[])).await.unwrap();
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(disabled.into_body(), 65536)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("proxpulse_requests_total"));
+
+        let mut cfg = test_config(1_000_000, Duration::ZERO);
+        cfg.metrics_token = Some("s3cret".to_string());
+        let metrics = test_app_with(&cfg)
+            .oneshot(get_with("/metrics", &[("authorization", "Bearer s3cret")]))
+            .await
+            .unwrap();
         assert_eq!(metrics.status(), StatusCode::OK);
         let body = axum::body::to_bytes(metrics.into_body(), 65536)
             .await
@@ -897,6 +1103,8 @@ mod api_tests {
         let v = json(test_app(), get_with("/", &[])).await;
         assert_eq!(v["service"], "proxpulse-judge");
         assert_eq!(v["repository"], REPOSITORY);
+        assert!(v.get("trust_proxy").is_none());
+        assert!(v.get("trust_cf").is_none());
         assert_eq!(v["licenses"]["dbip_lite"]["license"], "CC BY 4.0");
         assert!(
             v["licenses"]["geolite2"]["url"]

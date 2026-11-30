@@ -191,7 +191,7 @@ fn percent_decoded(text: &str) -> Option<String> {
 pub enum ClientFrom {
     /// `CF-Connecting-IP`, written by the CDN in front of our edge.
     Cdn,
-    /// The last `X-Forwarded-For` entry, appended by our reverse proxy.
+    /// The first untrusted `X-Forwarded-For` entry from the right.
     Edge,
     /// The TCP peer.
     Socket,
@@ -203,14 +203,12 @@ pub struct Client {
     /// Canonical: an IPv4-mapped IPv6 address is the IPv4 one.
     pub ip: IpAddr,
     pub from: ClientFrom,
+    edge_hops: usize,
 }
 
-/// Resolve the real client IP (= proxy exit IP when checked via proxy).
-///
-/// Priority: `CF-Connecting-IP` (set by Cloudflare edge, single IP,
-/// only with both trust_proxy and trust_cf) → last X-Forwarded-For entry
-/// (appended by our own reverse proxy, only when trust_proxy) → socket
-/// address.
+/// Resolve through one reverse proxy. Use [`client_ip_with_trusted_proxies`]
+/// when the deployment has more than one trusted hop.
+#[cfg(test)]
 pub fn client_ip(
     cf_ip: Option<&str>,
     xff: Option<&str>,
@@ -218,8 +216,25 @@ pub fn client_ip(
     trust_proxy: bool,
     trust_cf: bool,
 ) -> Client {
-    // Config already clears trust_cf without trust_proxy; checked here too,
-    // since a CF header without a reverse proxy in front is the client's own.
+    client_ip_with_trusted_proxies(cf_ip, xff, socket_ip, trust_proxy, trust_cf, |_| false)
+}
+
+/// Resolve the real client IP (= proxy exit IP when checked via proxy).
+/// The caller checks that the socket peer is trusted; this function accepts
+/// only further XFF hops that also match the allowlist.
+///
+/// Priority: `CF-Connecting-IP` (only with both trust flags) → the first
+/// untrusted XFF entry from the right, after any trusted reverse-proxy hops →
+/// socket address. Invalid entries stop the walk; if no client can be resolved,
+/// the socket is used and the whole XFF remains client-controlled evidence.
+pub fn client_ip_with_trusted_proxies(
+    cf_ip: Option<&str>,
+    xff: Option<&str>,
+    socket_ip: IpAddr,
+    trust_proxy: bool,
+    trust_cf: bool,
+    is_trusted: impl Fn(IpAddr) -> bool,
+) -> Client {
     if trust_proxy
         && trust_cf
         && let Some(ip) = cf_ip.and_then(parse_host)
@@ -227,47 +242,65 @@ pub fn client_ip(
         return Client {
             ip,
             from: ClientFrom::Cdn,
+            edge_hops: 0,
         };
     }
-    if trust_proxy && let Some(ip) = split_xff(xff).last().and_then(|last| parse_host(last)) {
-        return Client {
-            ip,
-            from: ClientFrom::Edge,
-        };
+    if trust_proxy {
+        let raw = split_xff(xff);
+        if !raw.is_empty() {
+            let mut client_index = raw.len() - 1;
+            for index in (1..raw.len()).rev() {
+                let trusted = parse_host(raw[index].as_str()).is_some_and(&is_trusted);
+                if !trusted {
+                    break;
+                }
+                client_index = index - 1;
+            }
+            if let Some(ip) = parse_host(&raw[client_index]) {
+                return Client {
+                    ip,
+                    from: ClientFrom::Edge,
+                    edge_hops: raw.len() - 1 - client_index,
+                };
+            }
+        }
     }
     Client {
         ip: socket_ip.to_canonical(),
         from: ClientFrom::Socket,
+        edge_hops: 0,
     }
 }
 
-/// XFF entries added BEFORE our reverse proxy (i.e. by the checked proxy).
+/// XFF entries added BEFORE our trusted reverse proxies (i.e. by the checked
+/// proxy).
 ///
-/// How our edge appends determines the cleanup:
-/// - direct edge (Caddy/nginx): appends the client itself, which is also
-///   what [`client_ip`] resolves — pop that single trailing entry;
-/// - CDN in front of the edge (Cloudflare in front of Render, or in front
-///   of Caddy): the CDN writes the client and the hops below it append
-///   their own addresses after it (live Render shape:
-///   `[client, CF-egress, inner-LB]`), so everything from the CDN's client
-///   entry onward is our infrastructure — truncate there. This applies only
-///   when [`client_ip`] took the client from a valid `CF-Connecting-IP`.
-/// - socket client (`TRUST_PROXY=0`, or no usable entry): nothing of the
-///   chain is ours.
+/// - one or more direct edges (Caddy/nginx): [`client_ip_with_trusted_proxies`]
+///   finds the first untrusted address from the right; the resolved client and
+///   any trusted entries after it are removed;
+/// - CDN in front of the edges: the CDN writes the client and later hops append
+///   their own addresses after it, so everything from the CDN's client entry
+///   onward is our infrastructure. This applies only when the client came from
+///   a valid `CF-Connecting-IP` at a trusted socket peer;
+/// - socket client (no trusted peer, or no usable entry): nothing of the chain
+///   is ours.
 ///
 /// Either way only the copy our side added goes: a proxy that wrote its own
 /// exit address into XFF still reveals itself, behind Caddy and Cloudflare
 /// alike. The result keeps non-IP placeholders such as Squid's `unknown`.
-/// `client` must come from [`client_ip`] for the same `xff`; an entry is
-/// removed only when it is the client's address, so a mismatch fails closed.
+/// `client` must come from the resolver for the same `xff`; an entry is removed
+/// only when it is the client's address, so a mismatch fails closed.
 pub fn pre_edge_xff(xff: Option<&str>, client: Client) -> Vec<String> {
     let mut raw = split_xff(xff);
     let is_client = |e: &String| parse_host(e) == Some(client.ip);
     match client.from {
         ClientFrom::Socket => {}
         ClientFrom::Edge => {
-            if raw.last().is_some_and(is_client) {
-                raw.pop();
+            if client.edge_hops < raw.len() {
+                let client_index = raw.len() - 1 - client.edge_hops;
+                if is_client(&raw[client_index]) {
+                    raw.truncate(client_index);
+                }
             }
         }
         // The CDN appends the client address to the proxy-supplied chain,
@@ -719,7 +752,7 @@ mod tests {
 
     #[test]
     fn chain_strips_cdn_infra_hops() {
-        // Live Render shape: CF wrote the client, then CF-egress and the
+        // Live CDN shape: CF wrote the client, then CF-egress and the
         // inner LB appended their hops. All infra must go, whatever leaked
         // before it must stay.
         // Direct check.
@@ -772,6 +805,7 @@ mod tests {
             let other = Client {
                 ip: IpAddr::from([1, 1, 1, 1]),
                 from,
+                edge_hops: 0,
             };
             assert_eq!(pre_edge_xff(Some("9.9.9.9"), other), vec!["9.9.9.9"]);
         }
@@ -779,13 +813,14 @@ mod tests {
         let socket = Client {
             ip: IpAddr::from([9, 9, 9, 9]),
             from: ClientFrom::Socket,
+            edge_hops: 0,
         };
         assert_eq!(pre_edge_xff(Some("1.2.3.4, 9.9.9.9"), socket).len(), 2);
     }
 
     #[test]
-    fn render_direct_check_is_elite_not_transparent() {
-        // Full live Render-shaped request: CF-Connecting-IP is the client,
+    fn cdn_direct_check_is_elite_not_transparent() {
+        // Full live CDN-shaped request: CF-Connecting-IP is the client,
         // XFF carries [client, CF-egress, inner-LB]. Must be elite,
         // not transparent — with the real direct_ip and without it.
         let h = map(&[
@@ -812,8 +847,8 @@ mod tests {
     }
 
     #[test]
-    fn render_true_client_ip_is_not_a_leak() {
-        // Live Render headers: True-Client-IP duplicates the exit IP on
+    fn cdn_true_client_ip_is_not_a_leak() {
+        // Live CDN headers: True-Client-IP duplicates the exit IP on
         // every request. In a direct check direct_ip == exit IP, so without
         // the exclusion this misdetects as transparent.
         let h = map(&[

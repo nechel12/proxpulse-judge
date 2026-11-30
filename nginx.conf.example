@@ -1,5 +1,8 @@
 # nginx in front of proxpulse-judge (the Caddyfile.example equivalent).
-# In .env: TRUST_PROXY=1, TRUST_CF=0. The judge listens on 127.0.0.1 (docker-compose.yml).
+# In .env: TRUST_PROXY=1, TRUST_CF=0. For a host-to-host loopback path only:
+# TRUSTED_PROXIES=127.0.0.1/32,::1/128. With Docker, use the actual inspected
+# gateway/subnet instead (see docs/deploy.md); do not assume a private range.
+# The judge listens on 127.0.0.1 or an isolated backend network, not publicly.
 #
 # IMPORTANT: X-Real-IP, Via and Forwarded must not be added here (nginx templates
 # often set them): the judge treats them as proxy telltales and every check would
@@ -49,9 +52,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
-        # Appends the connecting address to the chain the checked
-        # proxy sent: the judge takes the last entry as the client IP
-        # and analyses the rest for leaks.
+        # Appends the connecting address to the checked proxy's chain.
+        # The judge skips only allowlisted hops from the right, takes the first
+        # untrusted address as the client and analyses earlier XFF for leaks.
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         # CF-Connecting-IP and True-Client-IP pass through: with TRUST_CF=0
         # (the default, no Cloudflare here) the judge never takes the client

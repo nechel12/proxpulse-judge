@@ -1,15 +1,20 @@
 # Caddy is installed SEPARATELY (on the host or as its own container).
 # A dedicated subdomain is expected (an A-record for the subdomain -> this server's IP).
+# Access logging is off here. If you enable it, filter the direct_ip and nonce
+# query parameters before logging requests to /judge.
 #
 # IMPORTANT: Caddy 2.5+ does NOT trust the incoming X-Forwarded-For by default
 # and replaces it with the immediate client's IP. The judge would then not
 # see the real IP the checked proxy put into XFF and report a false elite.
-# trusted_proxies below restores the chain; that is
-# safe only because the judge listens on 127.0.0.1 (see
-# docker-compose.yml) rather than facing the internet directly.
+# trusted_proxies below preserves the public incoming chain; it is Caddy's
+# setting, NOT the judge's TRUSTED_PROXIES (where /0 is forbidden).
 #
-# Caddy still appends the real peer last, so the judge
-# uses the last entry for the IP and the earlier ones for leak analysis.
+# The judge needs TRUST_PROXY=1, TRUST_CF=0 and an exact allowlist for the
+# socket that connects to its backend: 127.0.0.1/32,::1/128 only for a
+# host-to-host loopback path, otherwise the actual Docker gateway/subnet.
+# Keep the backend bound to loopback or an isolated Docker network.
+# Caddy appends the real peer; the judge skips only allowlisted hops from the
+# right, takes the first untrusted address and keeps earlier XFF for analysis.
 (judge) {
     reverse_proxy 127.0.0.1:8000 {
         trusted_proxies 0.0.0.0/0 ::/0
