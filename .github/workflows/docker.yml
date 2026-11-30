@@ -2,7 +2,7 @@
 # PR and main: tests (stable + MSRV), linters, smoke test of the runtime image.
 # Schedule (monthly, fresh DB-IP Lite) and a manual run from main rebuild the
 # latest signed release (not main's HEAD) with fresh databases and push the
-# multi-arch (amd64 + arm64) render image as :latest + :YYYYMM.
+# multi-arch (amd64 + arm64) DB-IP image as :latest + :YYYYMM.
 # A signed vX.Y.Z tag (see RELEASING.md) additionally publishes the
 # immutable :vX.Y.Z and creates a GitHub release with Linux binaries.
 # Each architecture builds on its own native runner, passes a smoke test
@@ -11,9 +11,8 @@
 # Test builds run WITHOUT a layer cache on purpose: otherwise the database
 # download stage would be cached and the monthly refresh would silently stop.
 # Actions are pinned by SHA; Dependabot updates them together with the comment.
-# The package usually inherits public from the public repo; if Render complains
-# Image Pull Failed — check visibility: profile → Packages →
-# then proxpulse-judge → Package settings → Change visibility → public.
+# The package usually inherits public from the public repo; if an image pull
+# fails, check visibility under Packages → proxpulse-judge → Package settings.
 name: docker
 
 on:
@@ -79,6 +78,8 @@ jobs:
         with:
           reporter: github-check
           fail_level: error
+          # GitHub supports concurrency.queue; actionlint 1.7.12 does not yet.
+          actionlint_flags: '-ignore="^unexpected key \"queue\" for \"concurrency\" section[.]"'
 
       - name: Hadolint
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
@@ -140,13 +141,12 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: read
     outputs:
       name: ${{ steps.meta.outputs.name }}
-      tags: ${{ steps.meta.outputs.tags }}
       ref: ${{ steps.release.outputs.ref }}
       version: ${{ steps.release.outputs.version }}
     steps:
@@ -174,11 +174,11 @@ jobs:
 
       # The image is built from a signed release: the pushed tag, or for
       # scheduled and manual runs the latest one on main, so unreleased code
-      # never reaches :latest or Render. The verified commit, not the tag name,
-      # is what the image job checks out, so a tag moved in between is not
-      # built. Forks (told apart by repository id, which survives renames)
-      # keep building their own main: "Sync fork" does not copy tags, and
-      # their tags are not signed with this key (README, variant C).
+      # never reaches :latest. The verified commit, not the tag name, is what
+      # the image job checks out, so a tag moved in between is not built.
+      # Forks (told apart by repository id, which survives renames) keep
+      # building their own main: "Sync fork" does not copy tags, and their
+      # tags are not signed with this key.
       - name: Release to build
         id: release
         env:
@@ -211,35 +211,37 @@ jobs:
           echo "version=$tag" >> "$GITHUB_OUTPUT"
           echo "Building $tag ($sha)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Image name and tags
+      - name: Image name
         id: meta
         run: |
           set -euo pipefail
           name="$(echo "ghcr.io/${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')/proxpulse-judge"
-          {
-            echo "name=$name"
-            echo "tags<<EOF"
-            echo "$name:latest"
-            echo "$name:$(date +%Y%m)"
-            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "$name:$GITHUB_REF_NAME"; fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      # On monthly/manual rebuilds the tests above ran on the workflow's
+      # ref, which can differ from the signed release actually being rebuilt.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.release.outputs.ref != github.sha
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ steps.release.outputs.ref }}
+          path: release-source
+          persist-credentials: false
 
-      - name: Refuse to overwrite a published version
-        if: github.ref_type == 'tag'
-        env:
-          IMAGE: ${{ steps.meta.outputs.name }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
+        if: steps.release.outputs.ref != github.sha
+        with:
+          toolchain: stable
+
+      - name: Test and audit the release being rebuilt
+        if: steps.release.outputs.ref != github.sha
+        working-directory: release-source
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "::error::$IMAGE:$GITHUB_REF_NAME is already published; version tags are immutable"
-            exit 1
-          fi
+          set -euo pipefail
+          msrv="$(awk -F'"' '/^rust-version = / { print $2; exit }' Cargo.toml)"
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" test --locked
+          cargo +stable install --locked cargo-audit --version 0.22.2
+          cargo audit
 
   # Each architecture on a native runner: test, scan, push by digest.
   image:
@@ -268,11 +270,11 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          target: render
+          target: render # compatibility with the previous signed release; the current Dockerfile aliases this to dbip-image
           platforms: linux/${{ matrix.arch }}
           load: true
           no-cache: true
-          tags: proxpulse-judge:render
+          tags: proxpulse-judge:dbip
           # Scheduled rebuilds run on main; these name the release commit that
           # was really built (the run's own provenance names main).
           labels: |
@@ -280,12 +282,12 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
 
       - name: Smoke test with baked databases
-        run: SMOKE_EXPECT_GEO=1 bash scripts/container-smoke.sh proxpulse-judge:render -e TRUST_PROXY=1
+        run: SMOKE_EXPECT_GEO=1 bash scripts/container-smoke.sh proxpulse-judge:dbip
 
       - name: Trivy image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: proxpulse-judge:render
+          image-ref: proxpulse-judge:dbip
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: 1
@@ -304,7 +306,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          target: render
+          target: render # compatibility with the previous signed release; the current Dockerfile aliases this to dbip-image
           platforms: linux/${{ matrix.arch }}
           provenance: mode=max
           sbom: true
@@ -327,8 +329,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Builds the multi-arch index from the tested digests and attaches
-  # the tags and the attestation to it.
+  # Builds the multi-arch index from the tested digests and attaches tags.
   # On a tag, the image goes out only after the binaries built, so a broken
   # binary build cannot leave a published :vX.Y.Z without its release.
   # binaries is skipped on scheduled runs, which must not skip this job.
@@ -339,15 +340,22 @@ jobs:
       && (needs.binaries.result == 'success' || needs.binaries.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: judge-ghcr-publish
+      queue: max
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
       artifact-metadata: write
-    env:
-      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/digests
@@ -364,45 +372,72 @@ jobs:
 
       - name: Create multi-arch image
         id: index
-        working-directory: ${{ runner.temp }}/digests
         env:
           IMAGE: ${{ needs.prepare.outputs.name }}
-          TAGS: ${{ needs.prepare.outputs.tags }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.ref }}
         run: |
           set -euo pipefail
           args=()
-          while IFS= read -r tag; do
-            if [ -n "$tag" ]; then args+=(-t "$tag"); fi
-          done <<< "$TAGS"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+              echo "::error::$IMAGE:$VERSION is already published; version tags are immutable"
+              exit 1
+            fi
+            args+=(-t "$IMAGE:$VERSION")
+          fi
+          # Checkout happens after acquiring the publishing lock. An older
+          # build can publish its own version tag, but cannot move the shared
+          # tags after a newer release was selected.
+          main_sha="$(git rev-parse HEAD)"
+          if [ "$VERSION" != main ]; then
+            latest="$(git describe --abbrev=0 --match 'v[0-9]*' HEAD)"
+            main_sha="$(git rev-parse "$latest^{commit}")"
+          else
+            latest=main
+          fi
+          if [ "$VERSION" = "$latest" ] && [ "$RELEASE_SHA" = "$main_sha" ]; then
+            args+=(-t "$IMAGE:latest" -t "$IMAGE:$(date -u +%Y%m)")
+          else
+            echo "Skipped shared tags: $VERSION ($RELEASE_SHA) is no longer current." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "${#args[@]}" -eq 0 ]; then exit 0; fi
+
           sources=()
-          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
-          docker buildx imagetools create "${args[@]}" "${sources[@]}"
-          digest="$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)"
+          cd "$RUNNER_TEMP/digests"
+          for digest in *; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            sources+=("$IMAGE@sha256:$digest")
+          done
+          metadata="$RUNNER_TEMP/judge-index.json"
+          docker buildx imagetools create --metadata-file "$metadata" "${args[@]}" "${sources[@]}"
+          digest="$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # Retry attestation independently, without republishing an immutable tag.
+  attest:
+    needs: [prepare, publish]
+    if: needs.publish.outputs.digest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ needs.prepare.outputs.name }}
-          subject-digest: ${{ steps.index.outputs.digest }}
+          subject-digest: ${{ needs.publish.outputs.digest }}
           push-to-registry: true
-
-      # Automatic redeploy of your own Render service after a fresh build.
-      # Runs only where the RENDER_DEPLOY_HOOK secret is set (this repository
-      # and forks that add it). The secret lives in the job env (not step env): a step's if
-      # is evaluated before its own env is applied.
-      # For forks: Render dashboard → service → Settings → Deploy Hook →
-      # copy the URL into Secrets → RENDER_DEPLOY_HOOK, and enable
-      # Actions in the fork's Actions tab (off by default; the schedule
-      # lives only on the default branch and dies after 60 days without
-      # activity — see README, variant C).
-      # An unreachable Render must not fail the job: the image is already
-      # published, and a failure here would skip the GitHub release.
-      - name: Trigger Render redeploy
-        if: ${{ env.RENDER_DEPLOY_HOOK != '' }}
-        run: |
-          curl -fsS --max-time 30 "$RENDER_DEPLOY_HOOK" \
-            || echo "::warning::Render deploy hook failed; redeploy the service by hand"
 
   # Static (musl) Linux binaries for the release.
   binaries:
@@ -422,6 +457,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
         with:
@@ -453,7 +490,7 @@ jobs:
           retention-days: 1
 
   release:
-    needs: [binaries, publish]
+    needs: [binaries, attest]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -1,9 +1,11 @@
 # One Dockerfile, two targets (the last stage is the default target):
-#   runtime — VPS: databases in the mounted /app/geo (docker-compose.yml);
-#             if no .mmdb is present, the entrypoint downloads DB-IP Lite;
-#   render  — free hosting (Render and similar): DB-IP Lite baked into the image,
-#             no disk needed, the container is stateless, no curl inside.
-#             Example: docker build --target render .
+#   runtime    — VPS: databases in the mounted /app/geo (docker-compose.yml);
+#                if no .mmdb is present, the entrypoint downloads DB-IP Lite;
+#   dbip-image — DB-IP Lite baked into the image, no disk needed, stateless,
+#                no curl inside. Example: docker build --target dbip-image .
+# The render stage below is only a legacy build-target alias: scheduled CI
+# rebuilds the previous signed release, whose workflow still requests it.
+# It does not make Render a supported deployment.
 # DB-IP Lite is distributed under CC BY 4.0 — attribution is required:
 # "IP Geolocation by DB-IP" with a link to https://db-ip.com
 # (see also GET / — the service serves the licenses itself).
@@ -12,9 +14,8 @@
 # Base images are pinned by digest; Dependabot updates them. Debian's security
 # fixes are applied at build time (apt-get upgrade in base), so a fixed package
 # does not wait for the next base image.
-# TRUST_PROXY/TRUST_CF are deliberately unset: the image keeps the safe default 0,
-# the environment defines the topology (.env, render.yaml). An image with TRUST_CF=1
-# run directly would let anyone spoof the IP with a CF-Connecting-IP header.
+# TRUST_PROXY/TRUST_CF/TRUSTED_PROXIES are deliberately unset: the image keeps
+# the safe defaults, and the environment defines the actual topology.
 
 FROM rust:1.99-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS build
 WORKDIR /build
@@ -48,7 +49,7 @@ LABEL org.opencontainers.image.title="proxpulse-judge" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 # DB-IP Lite download tools: in runtime for the entrypoint fallback,
-# in render only at build time.
+# in dbip-image only at build time.
 FROM base AS fetcher
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl gzip \
@@ -60,10 +61,13 @@ COPY scripts/download-dbip.sh /app/scripts/
 FROM fetcher AS dbip
 RUN GEO_DIR=/app/geo bash /app/scripts/download-dbip.sh
 
-FROM base AS render
+FROM base AS dbip-image
 COPY --from=dbip --chown=judge:judge /app/geo /app/geo
 USER judge
 LABEL org.opencontainers.image.description="Self-hosted proxy-check backend with embedded DB-IP Lite geo DBs (CC BY 4.0, IP Geolocation by DB-IP https://db-ip.com)"
+
+# Kept solely so the previous release's scheduled CI can rebuild its image.
+FROM dbip-image AS render
 
 FROM fetcher AS runtime
 USER judge
