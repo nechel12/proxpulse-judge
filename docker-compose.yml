@@ -6,8 +6,9 @@ services:
     image: proxpulse-judge:local
     container_name: proxpulse-judge
     restart: unless-stopped
-    # The service drains for up to 25 s; Docker's default 10 s would cut it.
-    stop_grace_period: 30s
+    # In-flight requests get up to 25 s and a stuck task up to 50 s; Docker's
+    # default 10 s would cut the drain short.
+    stop_grace_period: 55s
     ports:
       - "127.0.0.1:${PORT:-8000}:${PORT:-8000}" # only the reverse proxy faces outward
     volumes:
