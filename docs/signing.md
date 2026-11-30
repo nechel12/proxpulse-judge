@@ -21,8 +21,8 @@ fails verification.
 
 Signatures matter only where `/judge` answers plain HTTP. The Caddy and nginx
 examples serve `/judge`, `/content`, `/headers`, and `/ip` over plain HTTP on
-port 80 and redirect everything else, `/key` included, to HTTPS. Render
-redirects all HTTP to HTTPS, which hides the request from the judge, so
+port 80 and redirect everything else, `/key` included, to HTTPS. A hosting
+platform that redirects all HTTP to HTTPS hides the request from the judge, so
 ProxPulse gets no anonymity verdict from it. (Before checker 0.6.1, its
 HTTP-only mode reported one from the HTTPS answer, usually a false `elite`
 whose signature still verified.) Signatures need judge 0.6.1 or newer; an older

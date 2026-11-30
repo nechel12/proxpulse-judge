@@ -4,6 +4,20 @@
 
 ### Security
 
+- Monthly and manual builds test and audit the exact signed release they
+  rebuild. GHCR publishing serializes shared tag changes and attests the
+  created OCI index's digest, even if a newer release superseded the build.
+- The nginx example records request paths without query strings so it does
+  not log the checker's direct IP from `/judge`.
+- Update `curve25519-dalek` to address RUSTSEC-2026-0620.
+- The default public connection cap is 1024. Set `MAX_CONNECTIONS` to tune
+  it and `MONITOR_PORT` for a separate, loopback-only health/readiness/metrics
+  listener. Docker health checks use that listener by default.
+- `/metrics` is disabled (`404`) until `METRICS_TOKEN` is set; enabling it
+  requires the bearer token on every request. **Upgrade note:** existing
+  unauthenticated Prometheus scrapes must configure a token and send it.
+  `GET /` no longer discloses `TRUST_PROXY`/`TRUST_CF`; the local startup log
+  still reports them to the operator.
 - A setting that is not valid Unicode now stops startup, except `RUST_LOG`.
   Before, it counted as unset, so such a `METRICS_TOKEN` left `/metrics` open.
 - A client that connects and sends nothing, or only the start of an HTTP/2
@@ -14,9 +28,16 @@
   headers, closes a connection whose response makes no progress for 30
   seconds (a client that stops reading), and after 5 minutes lets a
   connection finish the request in flight and then closes it.
+- Forwarded client-IP headers now require `TRUSTED_PROXIES`: the immediate
+  socket peer must match an IPv4/IPv6 address or CIDR before XFF,
+  `CF-Connecting-IP`, `EDGE_HEADERS` or forwarded-IP rate limiting are trusted.
+  Right-to-left XFF resolution skips only allowlisted further hops. Empty or
+  unrestricted (`/0`) allowlists cannot enable trust. **Upgrade note:** an
+  existing `TRUST_PROXY=1` installation must list its actual proxies before
+  restarting; see `docs/migration-trusted-proxies.md` (and its Russian version).
 - Scheduled and manual image builds rebuild the latest signed release instead
-  of `main`'s HEAD, so unreleased code no longer reaches `:latest`, `:YYYYMM`
-  or the Render redeploy. Forks still build their own `main`.
+  of `main`'s HEAD, so unreleased code no longer reaches `:latest` or
+  `:YYYYMM`. Forks still build their own `main`.
 - The `METRICS_TOKEN` comparison no longer tells the token's length: both
   sides are hashed before the constant-time comparison.
 - Image builds apply Debian's security updates, so a fixed package (such as
@@ -36,6 +57,12 @@
 
 ### Changed
 
+- Render is removed from supported production deployments and its Blueprint is
+  deleted: the platform cannot provide the required universal trusted-source
+  guarantee for `CF-Connecting-IP`. The DB-IP image target is now named
+  `dbip-image`; the old target remains only as a Docker build-stage alias so
+  scheduled builds can rebuild the previous signed release. See the migration
+  guides for moving to Caddy/nginx or Cloudflare Tunnel.
 - Geo records are read in MaxMind's shape only, which DB-IP Lite follows key
   for key. The flat spellings (`country_code`, `lat`, `lon`, `asn`, `org`
   and the like) that neither database has are no longer read: a custom
@@ -113,8 +140,6 @@
 - `geo/README.md` renders as text instead of nine headings, and the README
   no longer suggests logrotate for logs that go to stdout (journald keeps
   them under systemd).
-- A Render service from `render.yaml` gets a generated `METRICS_TOKEN`, so its
-  `/metrics` is no longer open.
 - The README says how the checker learns its own IP (`api.ipify.org`, then
   this judge's `/ip`), that signatures need judge 0.6.1 or newer, and which
   version numbers are the checker's; it no longer claims that only what came

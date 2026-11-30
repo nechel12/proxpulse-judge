@@ -19,11 +19,11 @@ for f in scripts/*.sh; do bash -n "$f"; done
 For Docker changes, build the affected image:
 
 ```sh
-docker build .                   # runtime target (VPS, docker compose)
-docker build --target render .   # Render image with baked DB-IP Lite
+docker build .                       # runtime target (VPS, docker compose)
+docker build --target dbip-image .   # generic image with baked DB-IP Lite
 ```
 
-The `render` target downloads the DB-IP Lite databases and is slower; the
+The `dbip-image` target downloads the DB-IP Lite databases and is slower; the
 default target is enough for most code changes. Base images are pinned by
 digest; let Dependabot bump them.
 
@@ -53,13 +53,14 @@ Documentation comes in pairs: `README.md` with `README.ru.md`, and each
   user-visible change.
 - Update `README.md` and `README.ru.md` together when behavior or
   configuration changes; a new environment variable also goes into
-  `.env.example`, and into `render.yaml` when Render needs it.
+  `.env.example` and the bilingual deployment documentation.
 - Do not commit secrets, `.env` files, database files, or build artifacts.
 - Keep CI green. The `docker` workflow runs formatting, clippy and tests on
   stable and on the MSRV (`rust-version` in `Cargo.toml`), `cargo audit`,
   actionlint, hadolint, a shell syntax check, and builds the image for a smoke
-  and load check and a Trivy scan. `scripts/smoke.sh` reads
-  `SMOKE_METRICS_TOKEN` when `/metrics` needs a token.
+  and load check and a Trivy scan. `scripts/smoke.sh` expects disabled metrics
+  (`404`) by default; set `SMOKE_METRICS_TOKEN` to test an enabled endpoint and
+  its rejection of unauthenticated requests.
 
 ## Reporting security issues
 
