@@ -13,7 +13,12 @@ mod ratelimit;
 mod server;
 mod sign;
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use app::{AppState, REQUEST_TIMEOUT, VERSION};
 use config::Config;
@@ -21,8 +26,7 @@ use geo::GeoPool;
 
 /// Request headers must arrive within this time (slowloris guard).
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// Open connections at once, idle keep-alive ones included.
-const MAX_CONNECTIONS: usize = 4096;
+const MONITOR_CONNECTIONS: usize = 16;
 /// A response write that makes no progress for this long closes the connection.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A connection takes no new request after this time; one still busy is
@@ -126,7 +130,7 @@ async fn main() {
         }
     };
     let state = Arc::new(AppState::new(GeoPool::open(Path::new(&cfg.geo_dir)), &cfg));
-    let app = app::build_app(state);
+    let app = app::build_app(state.clone());
 
     let addr = SocketAddr::new(cfg.bind, cfg.port);
     tracing::info!(
@@ -147,19 +151,58 @@ async fn main() {
             "(SIGNING_KEY)"
         },
     );
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("cannot bind {addr}: {e}");
-            std::process::exit(1);
-        }
-    };
+    let listener = bind_listener(addr).await;
     let limits = server::Limits {
         header_read_timeout: HEADER_READ_TIMEOUT,
-        max_connections: MAX_CONNECTIONS,
+        max_connections: cfg.max_connections,
         write_timeout: WRITE_TIMEOUT,
         max_connection_age: MAX_CONNECTION_AGE,
         shutdown_grace: REQUEST_TIMEOUT + Duration::from_secs(5),
     };
-    server::serve(listener, app, limits, shutdown_signal()).await;
+    let Some(port) = cfg.monitor_port else {
+        server::serve(listener, app, limits, shutdown_signal()).await;
+        return;
+    };
+
+    let monitor_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let monitor = bind_listener(monitor_addr).await;
+    tracing::info!(%monitor_addr, "local monitoring listener");
+    let monitor_limits = server::Limits {
+        max_connections: MONITOR_CONNECTIONS,
+        ..limits
+    };
+    let (closing, _) = tokio::sync::watch::channel(false);
+    let shutdown = async {
+        shutdown_signal().await;
+        closing.send_replace(true);
+    };
+    tokio::join!(
+        shutdown,
+        server::serve(
+            listener,
+            app,
+            limits,
+            wait_for_shutdown(closing.subscribe())
+        ),
+        server::serve(
+            monitor,
+            app::build_monitor_app(state),
+            monitor_limits,
+            wait_for_shutdown(closing.subscribe())
+        ),
+    );
+}
+
+async fn bind_listener(addr: SocketAddr) -> tokio::net::TcpListener {
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!("cannot bind {addr}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn wait_for_shutdown(mut closing: tokio::sync::watch::Receiver<bool>) {
+    let _ = closing.wait_for(|done| *done).await;
 }

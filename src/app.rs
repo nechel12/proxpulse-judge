@@ -586,12 +586,22 @@ async fn judge(
     res
 }
 
-pub fn build_app(state: Arc<AppState>) -> Router {
+fn monitor_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/", get(index))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_ep))
+}
+
+pub fn build_monitor_app(state: Arc<AppState>) -> Router {
+    monitor_routes()
+        .layer(axum::middleware::from_fn(response_headers_mw))
+        .with_state(state)
+}
+
+pub fn build_app(state: Arc<AppState>) -> Router {
+    monitor_routes()
+        .route("/", get(index))
         .route("/generate_204", get(generate_204))
         .route("/ip", get(ip))
         .route("/headers", get(headers_echo))
@@ -649,6 +659,8 @@ mod api_tests {
         Config {
             port: 8000,
             bind: IpAddr::from([127, 0, 0, 1]),
+            max_connections: crate::config::DEFAULT_MAX_CONNECTIONS,
+            monitor_port: None,
             geo_dir: NO_GEO_DIR.to_string(),
             trust_proxy: true,
             trust_cf: true,
@@ -1044,6 +1056,21 @@ mod api_tests {
         let res = test_app().oneshot(get_with("/content", &[])).await.unwrap();
         assert!(res.headers().get(CACHE_CONTROL).is_none());
         assert!(res.headers().get(X_CONTENT_TYPE_OPTIONS).is_some());
+    }
+
+    #[tokio::test]
+    async fn monitor_listener_only_serves_monitoring_routes() {
+        let cfg = test_config(1, Duration::ZERO);
+        let monitor = build_monitor_app(test_state(Path::new(NO_GEO_DIR), &cfg));
+        for (path, status) in [
+            ("/healthz", StatusCode::OK),
+            ("/readyz", StatusCode::OK),
+            ("/metrics", StatusCode::NOT_FOUND),
+            ("/judge", StatusCode::NOT_FOUND),
+        ] {
+            let response = monitor.clone().oneshot(get_with(path, &[])).await.unwrap();
+            assert_eq!(response.status(), status, "{path}");
+        }
     }
 
     #[tokio::test]

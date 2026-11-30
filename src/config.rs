@@ -6,9 +6,15 @@ use std::{
     time::Duration,
 };
 
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS_LIMIT: usize = 4096;
+
 pub struct Config {
     pub port: u16,
     pub bind: IpAddr,
+    pub max_connections: usize,
+    /// Optional local-only socket reserved for monitoring requests.
+    pub monitor_port: Option<u16>,
     pub geo_dir: String,
     /// Accept forwarded headers only from these TCP peers.
     pub trust_proxy: bool,
@@ -133,9 +139,12 @@ impl Config {
             );
             edge_headers.clear();
         }
+        let port = parse_port(get("PORT")?.as_deref())?;
         Ok(Self {
-            port: parse_port(get("PORT")?.as_deref())?,
+            port,
             bind: parse_bind(get("BIND_ADDR")?.as_deref())?,
+            max_connections: parse_max_connections(get("MAX_CONNECTIONS")?.as_deref())?,
+            monitor_port: parse_monitor_port(get("MONITOR_PORT")?.as_deref(), port)?,
             geo_dir: geo_dir(get("GEO_DIR")?.as_deref()),
             trust_proxy,
             trust_cf,
@@ -175,6 +184,27 @@ fn parse_port(raw: Option<&str>) -> Result<u16, String> {
     }
 }
 
+fn parse_max_connections(raw: Option<&str>) -> Result<usize, String> {
+    let n = parse_number("MAX_CONNECTIONS", raw, DEFAULT_MAX_CONNECTIONS)?;
+    if !(1..=MAX_CONNECTIONS_LIMIT).contains(&n) {
+        return Err(format!(
+            "MAX_CONNECTIONS: expected 1 to {MAX_CONNECTIONS_LIMIT}, got {n}"
+        ));
+    }
+    Ok(n)
+}
+
+fn parse_monitor_port(raw: Option<&str>, public_port: u16) -> Result<Option<u16>, String> {
+    if raw.is_some_and(|value| value.trim() == "auto") {
+        return Ok(Some(if public_port == 8001 { 8002 } else { 8001 }));
+    }
+    let port = parse_number("MONITOR_PORT", raw, 0)?;
+    if port == public_port {
+        return Err("MONITOR_PORT: must differ from PORT".into());
+    }
+    Ok((port != 0).then_some(port))
+}
+
 /// `GEO_DIR`: unset or blank is the image's folder, like the other settings;
 /// a blank value used to be opened as the path "" and left geo empty.
 pub fn geo_dir(raw: Option<&str>) -> String {
@@ -184,18 +214,18 @@ pub fn geo_dir(raw: Option<&str>) -> String {
     }
 }
 
-/// Where `--healthcheck` connects: loopback for a wildcard bind, otherwise
-/// the bound address itself.
+/// Prefer the independent monitoring listener when configured.
 pub fn probe_addr() -> Option<SocketAddr> {
+    let port = parse_port(var("PORT").as_deref()).ok()?;
+    if let Some(port) = parse_monitor_port(var("MONITOR_PORT").as_deref(), port).ok()? {
+        return Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    }
     let ip = match parse_bind(var("BIND_ADDR").as_deref()).ok()? {
         IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
         ip => ip,
     };
-    Some(SocketAddr::new(
-        ip,
-        parse_port(var("PORT").as_deref()).ok()?,
-    ))
+    Some(SocketAddr::new(ip, port))
 }
 
 /// `1/true/yes/on` or `0/false/no/off` (any case); unset or empty is off.
@@ -323,6 +353,8 @@ mod tests {
             "EDGE_HEADERS",
             "PORT",
             "BIND_ADDR",
+            "MAX_CONNECTIONS",
+            "MONITOR_PORT",
             "GEO_DIR",
             "RDNS_TIMEOUT",
             "RATE_LIMIT_PER_MINUTE",
@@ -348,6 +380,8 @@ mod tests {
     fn unset_settings_take_their_defaults() {
         let cfg = Config::from_lookup(|_| Err(env::VarError::NotPresent)).unwrap();
         assert_eq!(cfg.port, 8000);
+        assert_eq!(cfg.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(cfg.monitor_port, None);
         assert!(!cfg.trust_proxy && !cfg.trust_cf);
         assert!(cfg.trusted_proxies.is_empty());
         assert!(cfg.metrics_token.is_none());
@@ -387,6 +421,10 @@ mod tests {
             ("PORT", "80a"),
             ("PORT", "0"),
             ("PORT", "65536"),
+            ("MAX_CONNECTIONS", "0"),
+            ("MAX_CONNECTIONS", "4097"),
+            ("MONITOR_PORT", "8000"),
+            ("MONITOR_PORT", "65536"),
             ("RATE_LIMIT_PER_MINUTE", "100/min"),
             ("RATE_LIMIT_PER_MINUTE", "-1"),
             ("RDNS_TIMEOUT", "abc"),
@@ -401,6 +439,14 @@ mod tests {
             0
         );
         assert_eq!(with("PORT", "").unwrap().port, 8000);
+        assert_eq!(with("MAX_CONNECTIONS", "512").unwrap().max_connections, 512);
+        assert_eq!(
+            with("MONITOR_PORT", "8001").unwrap().monitor_port,
+            Some(8001)
+        );
+        assert_eq!(with("MONITOR_PORT", "0").unwrap().monitor_port, None);
+        assert_eq!(parse_monitor_port(Some("auto"), 8000), Ok(Some(8001)));
+        assert_eq!(parse_monitor_port(Some("auto"), 8001), Ok(Some(8002)));
     }
 
     #[test]

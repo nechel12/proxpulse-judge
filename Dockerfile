@@ -36,6 +36,7 @@ RUN apt-get update && apt-get upgrade -y \
 COPY --from=build /build/target/release/proxpulse-judge /app/proxpulse-judge
 COPY scripts/docker-entrypoint.sh /app/scripts/
 ENV GEO_DIR=/app/geo \
+    MONITOR_PORT=auto \
     RUST_LOG=info
 EXPOSE 8000
 # The entrypoint may download databases for up to 10 minutes first.
