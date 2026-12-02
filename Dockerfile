@@ -17,7 +17,7 @@
 # TRUST_PROXY/TRUST_CF/TRUSTED_PROXIES are deliberately unset: the image keeps
 # the safe defaults, and the environment defines the actual topology.
 
-FROM rust:1.99-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS build
+FROM rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 # prefetch dependencies for layer caching
@@ -26,7 +26,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
 COPY src ./src
 RUN cargo build --release --locked
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS base
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
 RUN apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         bash ca-certificates \
